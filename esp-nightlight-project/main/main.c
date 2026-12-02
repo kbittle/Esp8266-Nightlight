@@ -66,6 +66,9 @@ static app_config_t g_cfg;
 
 static httpd_handle_t g_server = NULL;
 static esp_mqtt_client_handle_t g_mqtt = NULL;
+static volatile int g_mqtt_connected = 0;
+static volatile int g_sta_has_ip = 0;
+static TaskHandle_t s_mqtt_task = NULL;
 static char g_device_id[13] = {0};
 static char g_lwt_topic[96] = {0};
 
@@ -238,7 +241,7 @@ static void set_rgb_color(uint8_t r, uint8_t g, uint8_t b) {
 static void init_device_id(void) {
     if (g_device_id[0]) return;
     uint8_t mac[6] = {0};
-    esp_base_mac_addr_get(mac);
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
     snprintf(g_device_id, sizeof(g_device_id), "%02x%02x%02x%02x%02x%02x",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
@@ -248,6 +251,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     switch (event->event_id) {
         case MQTT_EVENT_CONNECTED: {
             ESP_LOGI(TAG, "MQTT connected");
+            g_mqtt_connected = 1;
             init_device_id();
             char topic[96];
             snprintf(topic, sizeof(topic), "nightlight/%s/color/command", g_device_id);
@@ -265,6 +269,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
         }
         case MQTT_EVENT_DISCONNECTED:
             ESP_LOGI(TAG, "MQTT disconnected");
+            g_mqtt_connected = 0;
             break;
         case MQTT_EVENT_DATA: {
             char topic[64];
@@ -327,7 +332,13 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
 }
 
 static void publish_state(esp_mqtt_client_handle_t client) {
-    if (!client) client = g_mqtt;
+    /* Calls from other tasks pass NULL; skip while offline so we never block on
+       the client's API lock during a reconnect attempt. State is republished
+       on MQTT_EVENT_CONNECTED. */
+    if (!client) {
+        if (!g_mqtt_connected) return;
+        client = g_mqtt;
+    }
     if (!client) return;
     init_device_id();
     char color_str[16];
@@ -351,11 +362,14 @@ static void publish_state(esp_mqtt_client_handle_t client) {
 }
 
 static void publish_info(esp_mqtt_client_handle_t client) {
-    if (!client) client = g_mqtt;
+    if (!client) {
+        if (!g_mqtt_connected) return;
+        client = g_mqtt;
+    }
     if (!client) return;
     init_device_id();
     uint8_t mac[6] = {0};
-    esp_base_mac_addr_get(mac);
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
     char ip_str[16] = "0.0.0.0";
     tcpip_adapter_ip_info_t ip_info;
     if (tcpip_adapter_get_ip_info(TCPIP_ADAPTER_IF_STA, &ip_info) == ESP_OK) {
@@ -375,13 +389,9 @@ static void publish_info(esp_mqtt_client_handle_t client) {
     esp_mqtt_client_publish(client, topic, payload, 0, 0, 1);
 }
 
-static void mqtt_start(void) {
+/* Only called from mqtt_task, which owns the client's lifecycle. */
+static void mqtt_create(void) {
     if (strlen(g_cfg.mqtt_uri) == 0) return;
-    if (g_mqtt) {
-        esp_mqtt_client_stop(g_mqtt);
-        esp_mqtt_client_destroy(g_mqtt);
-        g_mqtt = NULL;
-    }
     init_device_id();
     snprintf(g_lwt_topic, sizeof(g_lwt_topic), "nightlight/%s/availability", g_device_id);
     char uri[192];
@@ -396,6 +406,7 @@ static void mqtt_start(void) {
         .uri = uri,
         .username = g_cfg.mqtt_user,
         .password = g_cfg.mqtt_pass,
+        .keepalive = 30,  /* dead connection detected in ~30s instead of ~120s */
         .lwt_topic = g_lwt_topic,
         .lwt_msg = "offline",
         .lwt_msg_len = 7,
@@ -406,6 +417,47 @@ static void mqtt_start(void) {
     if (g_mqtt) {
         esp_mqtt_client_register_event(g_mqtt, ESP_EVENT_ANY_ID, mqtt_event_handler, g_mqtt);
         esp_mqtt_client_start(g_mqtt);
+    }
+}
+
+static void mqtt_destroy(void) {
+    if (!g_mqtt) return;
+    g_mqtt_connected = 0;
+    esp_mqtt_client_stop(g_mqtt);
+    esp_mqtt_client_destroy(g_mqtt);
+    g_mqtt = NULL;
+}
+
+#define MQTT_STUCK_TIMEOUT_MS (5 * 60 * 1000)
+
+/* Owns the MQTT client. The client auto-reconnects on its own; this task only
+   creates it on first IP, nudges it when WiFi comes back, and rebuilds it if
+   it has been offline for too long while WiFi is up (last-resort recovery). */
+static void mqtt_task(void *pv) {
+    TickType_t down_since = xTaskGetTickCount();
+    while (1) {
+        uint32_t got_ip = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10000));
+        TickType_t now = xTaskGetTickCount();
+
+        if (!g_sta_has_ip || g_mqtt_connected) {
+            down_since = now;
+            continue;
+        }
+        if (!g_mqtt) {
+            mqtt_create();
+            down_since = now;
+            continue;
+        }
+        if (got_ip) {
+            /* Skip the client's reconnect back-off now that the network is back. */
+            esp_mqtt_client_reconnect(g_mqtt);
+        }
+        if ((now - down_since) >= pdMS_TO_TICKS(MQTT_STUCK_TIMEOUT_MS)) {
+            ESP_LOGW(TAG, "MQTT offline for too long, recreating client");
+            mqtt_destroy();
+            mqtt_create();
+            down_since = xTaskGetTickCount();
+        }
     }
 }
 
@@ -422,6 +474,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         if (strlen(g_cfg.ssid)) esp_wifi_connect();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        g_sta_has_ip = 0;
         if (strlen(g_cfg.ssid) && s_wifi_reconnect_task == NULL) {
             xTaskCreate(wifi_reconnect_task, "wifi_reconnect", 2048, NULL, 5, &s_wifi_reconnect_task);
         }
@@ -436,7 +489,10 @@ static void ip_event_handler(void *arg, esp_event_base_t event_base, int32_t eve
     if (event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         ESP_LOGI(TAG, "Got IP: %s", ip4addr_ntoa(&event->ip_info.ip));
-        mqtt_start();
+        g_sta_has_ip = 1;
+        /* Don't touch the MQTT client here: this runs on the small system event
+           task, and client calls can block for the full network timeout. */
+        if (s_mqtt_task) xTaskNotifyGive(s_mqtt_task);
     }
 }
 
@@ -482,6 +538,8 @@ static void wifi_init(void) {
     }
 
     ESP_ERROR_CHECK(esp_wifi_start());
+    /* Mains-powered: disable modem sleep, which can drop packets on some APs. */
+    esp_wifi_set_ps(WIFI_PS_NONE);
 }
 
 static int append_json_str(char *buf, size_t size, int pos, const char *s) {
@@ -766,7 +824,7 @@ static void led_blink_task(void *pvParameters) {
 static void info_task(void *pv) {
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(60000));
-        if (g_mqtt) publish_info(NULL);
+        publish_info(NULL);
     }
 }
 
@@ -780,6 +838,7 @@ void app_main(void) {
     xTaskCreate(buttons_task, "buttons_task", 2048, NULL, 5, NULL);
     xTaskCreate(led_blink_task, "led_blink_task", 2048, NULL, 5, NULL);
     xTaskCreate(info_task, "info_task", 2048, NULL, 5, NULL);
+    xTaskCreate(mqtt_task, "mqtt_mgr", 3072, NULL, 5, &s_mqtt_task);
 
     wifi_init();
 
