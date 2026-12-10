@@ -50,7 +50,12 @@ static uint8_t custom_g = 0;
 static uint8_t custom_b = 0;
 static int custom_color = 0;
 static volatile int g_ap_clients = 0;
-static volatile TickType_t g_web_until = 0;
+static volatile TickType_t g_setup_activity = 0;
+
+#define SETUP_HOLD_MS          5000
+/* Setup mode ends after this long with no AP client connected and no web request. */
+#define SETUP_IDLE_TIMEOUT_MS  (5 * 60 * 1000)
+#define SETUP_AP_SSID          "NightLight-Setup"
 
 static const char *TAG = "nightlight";
 
@@ -77,8 +82,11 @@ static void publish_state(esp_mqtt_client_handle_t client);
 static void publish_info(esp_mqtt_client_handle_t client);
 
 static int setup_mode_active(void) {
-    if (!g_setup_enabled) return 0;
-    return g_ap_clients > 0 || xTaskGetTickCount() < g_web_until;
+    return g_setup_enabled;
+}
+
+static void setup_touch(void) {
+    g_setup_activity = xTaskGetTickCount();
 }
 
 static void update_leds(void) {
@@ -496,6 +504,19 @@ static void ip_event_handler(void *arg, esp_event_base_t event_base, int32_t eve
     }
 }
 
+static void configure_setup_ap(void) {
+    wifi_config_t ap_config = {
+        .ap = {
+            .ssid = SETUP_AP_SSID,
+            .ssid_len = strlen(SETUP_AP_SSID),
+            .password = "",
+            .max_connection = 4,
+            .authmode = WIFI_AUTH_OPEN
+        },
+    };
+    esp_wifi_set_config(ESP_IF_WIFI_AP, &ap_config);
+}
+
 static void wifi_init(void) {
     tcpip_adapter_init();
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -509,16 +530,7 @@ static void wifi_init(void) {
     if (g_setup_enabled) {
         ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
 
-        wifi_config_t ap_config = {
-            .ap = {
-                .ssid = "NightLight-Setup",
-                .ssid_len = strlen("NightLight-Setup"),
-                .password = "",
-                .max_connection = 4,
-                .authmode = WIFI_AUTH_OPEN
-            },
-        };
-        ESP_ERROR_CHECK(esp_wifi_set_config(ESP_IF_WIFI_AP, &ap_config));
+        configure_setup_ap();
     } else {
         ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     }
@@ -619,7 +631,7 @@ static void scan_aps_json(char *buf, size_t size) {
 }
 
 static esp_err_t scan_get_handler(httpd_req_t *req) {
-    g_web_until = xTaskGetTickCount() + pdMS_TO_TICKS(30000);
+    setup_touch();
     char *buf = malloc(4096);
     if (!buf) return ESP_FAIL;
     scan_aps_json(buf, 4096);
@@ -630,7 +642,7 @@ static esp_err_t scan_get_handler(httpd_req_t *req) {
 }
 
 static esp_err_t root_get_handler(httpd_req_t *req) {
-    g_web_until = xTaskGetTickCount() + pdMS_TO_TICKS(30000);
+    setup_touch();
     char *buf = malloc(8192);
     if (!buf) return ESP_FAIL;
     char saved_json[128];
@@ -649,7 +661,7 @@ static esp_err_t root_get_handler(httpd_req_t *req) {
 }
 
 static esp_err_t save_post_handler(httpd_req_t *req) {
-    g_web_until = xTaskGetTickCount() + pdMS_TO_TICKS(30000);
+    setup_touch();
     char body[1024];
     int remaining = req->content_len;
     int len = 0;
@@ -678,13 +690,9 @@ static esp_err_t save_post_handler(httpd_req_t *req) {
     const char *resp = "Saved. Rebooting...";
     httpd_resp_send(req, resp, strlen(resp));
 
-    g_web_until = 0;
-    if (g_server) {
-        httpd_stop(g_server);
-        g_server = NULL;
-    }
-    esp_wifi_set_mode(WIFI_MODE_STA);
-
+    /* Don't call httpd_stop() here: this runs on the server's own task and
+       httpd_stop() waits forever for that task to exit. The reboot tears the
+       server and AP down; setup_enabled is already cleared in NVS. */
     xTaskCreate(restart_task, "restart_task", 2048, NULL, 5, NULL);
     return ESP_OK;
 }
@@ -704,32 +712,37 @@ static httpd_handle_t start_webserver(void) {
     return NULL;
 }
 
-static void enable_setup_mode(void) {
-    if (g_setup_enabled) {
-        if (!g_server) g_server = start_webserver();
-        g_web_until = xTaskGetTickCount() + pdMS_TO_TICKS(30000);
-        return;
-    }
-    g_setup_enabled = 1;
+static void set_setup_flag(uint8_t en) {
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_u8(h, "setup_enabled", 1);
+        nvs_set_u8(h, "setup_enabled", en);
         nvs_commit(h);
         nvs_close(h);
     }
+}
+
+/* enable/disable are only called from buttons_task, never from an httpd handler. */
+static void enable_setup_mode(void) {
+    ESP_LOGI(TAG, "Entering setup mode");
+    set_setup_flag(1);
+    g_ap_clients = 0;
+    setup_touch();
+    g_setup_enabled = 1;
     esp_wifi_set_mode(WIFI_MODE_APSTA);
-    wifi_config_t ap_config = {
-        .ap = {
-            .ssid = "NightLight-Setup",
-            .ssid_len = strlen("NightLight-Setup"),
-            .password = "",
-            .max_connection = 4,
-            .authmode = WIFI_AUTH_OPEN
-        },
-    };
-    esp_wifi_set_config(ESP_IF_WIFI_AP, &ap_config);
+    configure_setup_ap();
     if (!g_server) g_server = start_webserver();
-    g_web_until = xTaskGetTickCount() + pdMS_TO_TICKS(30000);
+}
+
+static void disable_setup_mode(void) {
+    ESP_LOGI(TAG, "Leaving setup mode");
+    if (g_server) {
+        httpd_stop(g_server);
+        g_server = NULL;
+    }
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    g_ap_clients = 0;
+    set_setup_flag(0);
+    g_setup_enabled = 0;  /* led_blink_task restores normal output */
 }
 
 static void buttons_task(void *pvParameters) {
@@ -749,6 +762,7 @@ static void buttons_task(void *pvParameters) {
     int last_down = 1;
     TickType_t both_since = 0;
     int both_tracking = 0;
+    int hold_fired = 0;
 
     while (1) {
         int color = gpio_get_level(BTN_COLOR_GPIO);
@@ -778,13 +792,25 @@ static void buttons_task(void *pvParameters) {
             if (!both_tracking) {
                 both_tracking = 1;
                 both_since = xTaskGetTickCount();
-            } else if (!g_setup_enabled &&
-                       (xTaskGetTickCount() - both_since) >= pdMS_TO_TICKS(5000)) {
-                enable_setup_mode();
-                both_tracking = 0;
+            } else if (!hold_fired &&
+                       (xTaskGetTickCount() - both_since) >= pdMS_TO_TICKS(SETUP_HOLD_MS)) {
+                /* Fire once per hold; buttons must be released before the next toggle. */
+                hold_fired = 1;
+                if (g_setup_enabled) disable_setup_mode(); else enable_setup_mode();
             }
         } else {
             both_tracking = 0;
+            hold_fired = 0;
+        }
+
+        if (g_setup_enabled) {
+            if (g_ap_clients > 0) {
+                setup_touch();
+            } else if ((TickType_t)(xTaskGetTickCount() - g_setup_activity) >=
+                       pdMS_TO_TICKS(SETUP_IDLE_TIMEOUT_MS)) {
+                ESP_LOGI(TAG, "Setup mode idle timeout");
+                disable_setup_mode();
+            }
         }
 
         last_color = color;
@@ -835,7 +861,7 @@ void app_main(void) {
     nvs_init_safe();
     load_config();
 
-    xTaskCreate(buttons_task, "buttons_task", 2048, NULL, 5, NULL);
+    xTaskCreate(buttons_task, "buttons_task", 3072, NULL, 5, NULL);
     xTaskCreate(led_blink_task, "led_blink_task", 2048, NULL, 5, NULL);
     xTaskCreate(info_task, "info_task", 2048, NULL, 5, NULL);
     xTaskCreate(mqtt_task, "mqtt_mgr", 3072, NULL, 5, &s_mqtt_task);
@@ -843,6 +869,7 @@ void app_main(void) {
     wifi_init();
 
     if (g_setup_enabled) {
+        setup_touch();
         g_server = start_webserver();
     }
 }
