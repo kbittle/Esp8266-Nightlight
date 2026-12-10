@@ -73,6 +73,7 @@ static httpd_handle_t g_server = NULL;
 static esp_mqtt_client_handle_t g_mqtt = NULL;
 static volatile int g_mqtt_connected = 0;
 static volatile int g_sta_has_ip = 0;
+static volatile int g_scan_busy = 0;  /* pauses STA reconnects while a scan runs */
 static TaskHandle_t s_mqtt_task = NULL;
 static char g_device_id[13] = {0};
 static char g_lwt_topic[96] = {0};
@@ -473,7 +474,8 @@ static TaskHandle_t s_wifi_reconnect_task = NULL;
 
 static void wifi_reconnect_task(void *arg) {
     vTaskDelay(pdMS_TO_TICKS(1000));
-    if (strlen(g_cfg.ssid)) esp_wifi_connect();
+    /* The scan restarts the connection itself when it finishes. */
+    if (strlen(g_cfg.ssid) && !g_scan_busy) esp_wifi_connect();
     s_wifi_reconnect_task = NULL;
     vTaskDelete(NULL);
 }
@@ -563,6 +565,10 @@ static int append_json_str(char *buf, size_t size, int pos, const char *s) {
             if ((size_t)pos + 2 >= size - 1) break;
             buf[pos++] = '\\';
             buf[pos++] = (char)c;
+        } else if (c == '<') {
+            if ((size_t)pos + 6 >= size - 1) break;
+            memcpy(buf + pos, "\\u003c", 6);
+            pos += 6;
         } else if (c < 0x20) {
         } else {
             buf[pos++] = (char)c;
@@ -573,13 +579,34 @@ static int append_json_str(char *buf, size_t size, int pos, const char *s) {
     return pos;
 }
 
-static void scan_aps_json(char *buf, size_t size) {
+static void scan_resume_sta(void) {
+    g_scan_busy = 0;
+    if (!g_sta_has_ip && strlen(g_cfg.ssid)) esp_wifi_connect();
+}
+
+static esp_err_t scan_aps_json(char *buf, size_t size) {
     wifi_scan_config_t scfg;
     memset(&scfg, 0, sizeof(scfg));
     scfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
     scfg.scan_time.active.min = 100;
     scfg.scan_time.active.max = 300;
-    esp_wifi_scan_start(&scfg, true);
+
+    /* The driver refuses to scan while the STA is mid-connect, which is the
+       normal state when the saved network is wrong or out of range. Stop the
+       connect attempts for the duration of the scan, then resume them. */
+    g_scan_busy = 1;
+    esp_err_t err = esp_wifi_scan_start(&scfg, true);
+    for (int attempt = 0; err != ESP_OK && attempt < 3; attempt++) {
+        ESP_LOGW(TAG, "Scan refused (0x%x), pausing STA connect and retrying", err);
+        esp_wifi_disconnect();
+        vTaskDelay(pdMS_TO_TICKS(500));
+        err = esp_wifi_scan_start(&scfg, true);
+    }
+    if (err != ESP_OK) {
+        scan_resume_sta();
+        ESP_LOGE(TAG, "WiFi scan failed (0x%x)", err);
+        return err;
+    }
 
     uint16_t num = 0;
     esp_wifi_scan_get_ap_num(&num);
@@ -589,6 +616,8 @@ static void scan_aps_json(char *buf, size_t size) {
     uint16_t got = num;
     if (!recs) got = 0;
     if (recs) esp_wifi_scan_get_ap_records(&got, recs);
+    /* Only now resume connecting: a connect attempt discards the scan results. */
+    scan_resume_sta();
 
     char seen[40][33];
     memset(seen, 0, sizeof(seen));
@@ -628,35 +657,153 @@ static void scan_aps_json(char *buf, size_t size) {
     }
     if ((size_t)pos < size - 1) { buf[pos++] = ']'; buf[pos] = '\0'; }
     if (recs) free(recs);
+    ESP_LOGI(TAG, "WiFi scan found %d network(s)", seen_count);
+    return ESP_OK;
 }
 
 static esp_err_t scan_get_handler(httpd_req_t *req) {
     setup_touch();
     char *buf = malloc(4096);
     if (!buf) return ESP_FAIL;
-    scan_aps_json(buf, 4096);
+    if (scan_aps_json(buf, 4096) != ESP_OK) {
+        free(buf);
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_send(req, "scan failed", 11);
+        return ESP_OK;
+    }
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, buf, strlen(buf));
     free(buf);
     return ESP_OK;
 }
 
+static void html_escape(char *dst, size_t size, const char *src) {
+    size_t di = 0;
+    for (; src && *src; src++) {
+        const char *ent = NULL;
+        switch (*src) {
+            case '&': ent = "&amp;"; break;
+            case '<': ent = "&lt;"; break;
+            case '>': ent = "&gt;"; break;
+            case '"': ent = "&quot;"; break;
+            case '\'': ent = "&#39;"; break;
+        }
+        size_t n = ent ? strlen(ent) : 1;
+        if (di + n >= size) break;
+        if (ent) memcpy(dst + di, ent, n); else dst[di] = *src;
+        di += n;
+    }
+    dst[di] = '\0';
+}
+
+static const char PAGE_HEAD[] =
+    "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-sca"
+    "le=1'><title>NightLight Config</title><style>*{box-sizing:border-box}body{margin:0;font-family:system-ui,-appl"
+    "e-system,Segoe UI,Roboto,sans-serif;background:linear-gradient(135deg,#0f2027,#203a43,#2c5364);min-height:100v"
+    "h;display:flex;align-items:center;justify-content:center;padding:20px;color:#fff}.card{background:rgba(255,255"
+    ",255,.08);backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.15);border-radius:16px;padding:28px 32"
+    "px;max-width:420px;width:100%;box-shadow:0 10px 40px rgba(0,0,0,.4)}h1{margin:0 0 6px;font-size:24px}.sub{opac"
+    "ity:.7;font-size:14px;margin-bottom:20px}label{display:block;font-size:13px;margin:12px 0 6px;opacity:.9}input"
+    ",select{width:100%;padding:10px 12px;border-radius:8px;border:1px solid rgba(255,255,255,.2);background:rgba(0"
+    ",0,0,.25);color:#fff;font-size:15px}input:focus,select:focus{outline:none;border-color:#4fc3f7;box-shadow:0 0 "
+    "0 2px rgba(79,195,247,.25)}.hidden{display:none}button{margin-top:20px;width:100%;padding:12px;border:none;bor"
+    "der-radius:8px;background:linear-gradient(90deg,#4fc3f7,#0288d1);color:#fff;font-size:16px;font-weight:600;cur"
+    "sor:pointer}button:hover{filter:brightness(1.1)}.status{margin-top:12px;font-size:13px;opacity:.8;min-height:1"
+    "8px}.spinner{display:inline-block;width:14px;height:14px;border:2px solid rgba(255,255,255,.3);border-top-colo"
+    "r:#4fc3f7;border-radius:50%;animation:spin 1s linear infinite;vertical-align:middle;margin-right:6px}@keyframe"
+    "s spin{to{transform:rotate(360deg)}}.info{background:rgba(0,0,0,.2);border-radius:10px;padding:10px 14px;margi"
+    "n-bottom:8px;font-size:13px}.info div{display:flex;justify-content:space-between;gap:12px;padding:3px 0}.info "
+    "span{opacity:.7}.info b{font-weight:600;text-align:right;word-break:break-all}.ok{color:#81c784}.bad{color:#ff"
+    "b74d}</style></head><body><div class='card'><h1>NightLight</h1><p class='sub'>WiFi &amp; MQTT Configuration</p"
+    ">";
+
+static const char PAGE_TAIL[] =
+    "const select=document.getElementById('ssidSelect');const custom=document.getElementById('ssidCustom');const hi"
+    "dden=document.getElementById('ssidHidden');const status=document.getElementById('status');const form=document."
+    "getElementById('form');function addOption(v,t,s){const o=document.createElement('option');o.value=v;o.textCont"
+    "ent=t;if(s)o.selected=true;select.appendChild(o);}fetch('/scan').then(r=>{if(!r.ok)throw new Error('scan');ret"
+    "urn r.json();}).then(list=>{select.innerHTML='';let found=false;list.forEach(ap=>{const sel=savedSsid&&ap.ssid"
+    "===savedSsid;if(sel)found=true;addOption(ap.ssid,ap.ssid+' ('+ap.rssi+' dBm)',sel);});if(savedSsid&&!found)add"
+    "Option(savedSsid,savedSsid+' (saved)',true);addOption('__custom__','Other (enter manually)...',!savedSsid&&!li"
+    "st.length);if(!savedSsid&&!list.length)custom.classList.remove('hidden');status.textContent=list.length?('Foun"
+    "d '+list.length+' network(s).'):'No networks found. Enter SSID manually.';}).catch(e=>{select.innerHTML='';if("
+    "savedSsid)addOption(savedSsid,savedSsid+' (saved)',true);addOption('__custom__','Other (enter manually)...',!s"
+    "avedSsid);if(!savedSsid)custom.classList.remove('hidden');status.textContent='Scan failed. Enter SSID manually"
+    ".';});select.addEventListener('change',()=>{if(select.value==='__custom__'){custom.classList.remove('hidden');"
+    "custom.focus();}else custom.classList.add('hidden');});form.addEventListener('submit',e=>{const s=select.value"
+    "==='__custom__'?custom.value:select.value;if(!s){e.preventDefault();status.textContent='Choose a WiFi network "
+    "(or enter one manually) before saving.';return;}hidden.value=s;if(!form.password.value&&s!==savedSsid&&!confir"
+    "m('No WiFi password entered for \"'+s+'\". Save it as an open network?'))e.preventDefault();});</script></body"
+    "></html>";
+
+/* Sent in chunks so the page never needs one large heap buffer. Saved
+   passwords are never sent: the setup AP is open, so anyone nearby could read
+   them. A blank password field keeps the stored one (see save_post_handler). */
 static esp_err_t root_get_handler(httpd_req_t *req) {
     setup_touch();
-    char *buf = malloc(8192);
-    if (!buf) return ESP_FAIL;
-    char saved_json[128];
-    int sp = 0;
-    saved_json[0] = '\0';
-    sp = append_json_str(saved_json, sizeof(saved_json), sp, g_cfg.ssid);
-
-    snprintf(buf, 8192,
-        "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>NightLight Config</title>"
-        "<style>*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:linear-gradient(135deg,#0f2027,#203a43,#2c5364);min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;color:#fff}.card{background:rgba(255,255,255,.08);backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.15);border-radius:16px;padding:28px 32px;max-width:420px;width:100%%;box-shadow:0 10px 40px rgba(0,0,0,.4)}h1{margin:0 0 6px;font-size:24px}.sub{opacity:.7;font-size:14px;margin-bottom:20px}label{display:block;font-size:13px;margin:12px 0 6px;opacity:.9}input,select{width:100%%;padding:10px 12px;border-radius:8px;border:1px solid rgba(255,255,255,.2);background:rgba(0,0,0,.25);color:#fff;font-size:15px}input:focus,select:focus{outline:none;border-color:#4fc3f7;box-shadow:0 0 0 2px rgba(79,195,247,.25)}.hidden{display:none}button{margin-top:20px;width:100%%;padding:12px;border:none;border-radius:8px;background:linear-gradient(90deg,#4fc3f7,#0288d1);color:#fff;font-size:16px;font-weight:600;cursor:pointer}button:hover{filter:brightness(1.1)}.status{margin-top:12px;font-size:13px;opacity:.8;min-height:18px}.spinner{display:inline-block;width:14px;height:14px;border:2px solid rgba(255,255,255,.3);border-top-color:#4fc3f7;border-radius:50%%;animation:spin 1s linear infinite;vertical-align:middle;margin-right:6px}@keyframes spin{to{transform:rotate(360deg)}}</style></head><body><div class='card'><h1>NightLight</h1><p class='sub'>WiFi &amp; MQTT Configuration</p><form id='form' method='POST' action='/save'><label>WiFi Network</label><select id='ssidSelect'><option value='' disabled selected>Scanning...</option></select><input id='ssidCustom' class='hidden' type='text' placeholder='Enter SSID manually'><input type='hidden' name='ssid' id='ssidHidden'><label>WiFi Password</label><input name='password' type='password' value='%s'><label>MQTT URI</label><input name='mqtt_uri' value='%s' placeholder='mqtt://host:1883'><label>MQTT Username</label><input name='mqtt_user' value='%s'><label>MQTT Password</label><input name='mqtt_pass' type='password' value='%s'><button type='submit'>Save &amp; Reboot</button></form><div class='status' id='status'><span class='spinner'></span>Scanning for networks...</div></div><script>const savedSsid=%s;const select=document.getElementById('ssidSelect');const custom=document.getElementById('ssidCustom');const hidden=document.getElementById('ssidHidden');const status=document.getElementById('status');function addOption(v,t,s){const o=document.createElement('option');o.value=v;o.textContent=t;if(s)o.selected=true;select.appendChild(o);}fetch('/scan').then(r=>r.json()).then(list=>{select.innerHTML='';let found=false;list.forEach(ap=>{const sel=savedSsid&&ap.ssid===savedSsid;if(sel)found=true;addOption(ap.ssid,ap.ssid+' ('+ap.rssi+' dBm)',sel);});if(savedSsid&&!found)addOption(savedSsid,savedSsid+' (saved)',true);addOption('__custom__','Other (enter manually)...',false);status.textContent=list.length?('Found '+list.length+' network(s).'):'No networks found.';}).catch(e=>{select.innerHTML='';if(savedSsid)addOption(savedSsid,savedSsid+' (saved)',true);addOption('__custom__','Other (enter manually)...',true);status.textContent='Scan failed. Enter SSID manually.';});select.addEventListener('change',()=>{if(select.value==='__custom__'){custom.classList.remove('hidden');custom.focus();}else custom.classList.add('hidden');});document.getElementById('form').addEventListener('submit',()=>{if(select.value==='__custom__')hidden.value=custom.value;else hidden.value=select.value;});</script></body></html>",
-        g_cfg.pass, g_cfg.mqtt_uri, g_cfg.mqtt_user, g_cfg.mqtt_pass, saved_json);
+    init_device_id();
+    char *buf = malloc(1536);
+    /* Worst case each char expands to 6 ("&quot;"): uri 127 -> 763, user 63 -> 379. */
+    char *esc = malloc(768 + 384);
+    if (!buf || !esc) { free(buf); free(esc); return ESP_FAIL; }
     httpd_resp_set_type(req, "text/html");
-    httpd_resp_send(req, buf, strlen(buf));
+    httpd_resp_send_chunk(req, PAGE_HEAD, sizeof(PAGE_HEAD) - 1);
+
+    /* Status panel */
+    char ip_str[16] = "";
+    tcpip_adapter_ip_info_t ip_info;
+    if (g_sta_has_ip && tcpip_adapter_get_ip_info(TCPIP_ADAPTER_IF_STA, &ip_info) == ESP_OK) {
+        snprintf(ip_str, sizeof(ip_str), "%s", ip4addr_ntoa(&ip_info.ip));
+    }
+    char ssid_esc[200];
+    html_escape(ssid_esc, sizeof(ssid_esc), g_cfg.ssid);
+    char wifi_str[300];
+    if (!g_cfg.ssid[0]) {
+        snprintf(wifi_str, sizeof(wifi_str), "<b class='bad'>Not configured</b>");
+    } else if (g_sta_has_ip) {
+        snprintf(wifi_str, sizeof(wifi_str), "<b class='ok'>%s (%s)</b>", ssid_esc, ip_str);
+    } else {
+        snprintf(wifi_str, sizeof(wifi_str), "<b class='bad'>Not connected to %s</b>", ssid_esc);
+    }
+    snprintf(buf, 1536,
+        "<div class='info'>"
+        "<div><span>Device ID</span><b>%s</b></div>"
+        "<div><span>MQTT topics</span><b>nightlight/%s/...</b></div>"
+        "<div><span>WiFi</span>%s</div>"
+        "<div><span>MQTT</span>%s</div>"
+        "</div>",
+        g_device_id, g_device_id, wifi_str,
+        g_mqtt_connected ? "<b class='ok'>Connected</b>" : "<b class='bad'>Not connected</b>");
+    httpd_resp_send_chunk(req, buf, strlen(buf));
+
+    /* Form */
+    const char *keep = "Saved - leave blank to keep";
+    char *uri_esc = esc, *user_esc = esc + 768;
+    html_escape(uri_esc, 768, g_cfg.mqtt_uri);
+    html_escape(user_esc, 384, g_cfg.mqtt_user);
+    snprintf(buf, 1536,
+        "<form id='form' method='POST' action='/save'>"
+        "<label>WiFi Network</label><select id='ssidSelect'><option value='' disabled selected>Scanning...</option></select>"
+        "<input id='ssidCustom' class='hidden' type='text' maxlength='32' placeholder='Enter SSID manually'>"
+        "<input type='hidden' name='ssid' id='ssidHidden'>"
+        "<label>WiFi Password</label><input name='password' type='password' maxlength='64' placeholder='%s'>"
+        "<label>MQTT URI</label><input name='mqtt_uri' maxlength='127' value='%s' placeholder='mqtt://host:1883'>"
+        "<label>MQTT Username</label><input name='mqtt_user' maxlength='63' value='%s'>"
+        "<label>MQTT Password</label><input name='mqtt_pass' type='password' maxlength='63' placeholder='%s'>"
+        "<button type='submit'>Save &amp; Reboot</button></form>"
+        "<div class='status' id='status'><span class='spinner'></span>Scanning for networks...</div></div>"
+        "<script>const savedSsid=",
+        g_cfg.pass[0] ? keep : "", uri_esc, user_esc, g_cfg.mqtt_pass[0] ? keep : "");
+    httpd_resp_send_chunk(req, buf, strlen(buf));
+
+    int sp = append_json_str(buf, 1536, 0, g_cfg.ssid);
+    buf[sp++] = ';';
+    buf[sp] = '\0';
+    httpd_resp_send_chunk(req, buf, sp);
+    httpd_resp_send_chunk(req, PAGE_TAIL, sizeof(PAGE_TAIL) - 1);
+    httpd_resp_send_chunk(req, NULL, 0);
     free(buf);
+    free(esc);
     return ESP_OK;
 }
 
@@ -679,11 +826,32 @@ static esp_err_t save_post_handler(httpd_req_t *req) {
     body[len] = '\0';
 
     app_config_t cfg = g_cfg;
-    get_field(body, "ssid", cfg.ssid, sizeof(cfg.ssid));
-    get_field(body, "password", cfg.pass, sizeof(cfg.pass));
+    char ssid[sizeof(cfg.ssid)] = {0};
+    if (get_field(body, "ssid", ssid, sizeof(ssid)) != 0 || ssid[0] == '\0') {
+        /* Never save an empty SSID: the device could not join any network. */
+        httpd_resp_set_status(req, "400 Bad Request");
+        const char *err = "No WiFi network was selected. Go back and choose one.";
+        httpd_resp_send(req, err, strlen(err));
+        return ESP_OK;
+    }
+    int ssid_changed = strcmp(ssid, g_cfg.ssid) != 0;
+    strcpy(cfg.ssid, ssid);
+
+    /* Passwords are not sent to the page, so a blank field means "keep".
+       For a different network a blank WiFi password means an open network;
+       clearing the MQTT username also clears the MQTT password. */
+    char pass[sizeof(cfg.pass)] = {0};
+    get_field(body, "password", pass, sizeof(pass));
+    if (pass[0] || ssid_changed) strcpy(cfg.pass, pass);
+
     get_field(body, "mqtt_uri", cfg.mqtt_uri, sizeof(cfg.mqtt_uri));
     get_field(body, "mqtt_user", cfg.mqtt_user, sizeof(cfg.mqtt_user));
-    get_field(body, "mqtt_pass", cfg.mqtt_pass, sizeof(cfg.mqtt_pass));
+    char mqtt_pass[sizeof(cfg.mqtt_pass)] = {0};
+    get_field(body, "mqtt_pass", mqtt_pass, sizeof(mqtt_pass));
+    if (mqtt_pass[0]) strcpy(cfg.mqtt_pass, mqtt_pass);
+    else if (!cfg.mqtt_user[0]) cfg.mqtt_pass[0] = '\0';
+    ESP_LOGI(TAG, "Saving config: ssid=%s (changed=%d, pass %s), mqtt_uri=%s",
+             cfg.ssid, ssid_changed, pass[0] ? "new" : (ssid_changed ? "empty" : "kept"), cfg.mqtt_uri);
 
     save_config(&cfg);
 
